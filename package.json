@@ -1,0 +1,19 @@
+{
+  "name": "stack-tower-skyline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "스택 타워: 스카이라인 — Google Play 출시용 Capacitor 프로젝트",
+  "scripts": {
+    "cap:init": "cap add android",
+    "cap:sync": "cap sync android",
+    "cap:open": "cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2",
+    "@capacitor-community/admob": "^6.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}

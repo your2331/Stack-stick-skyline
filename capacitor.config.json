@@ -1,0 +1,9 @@
+{
+  "appId": "com.choiujin.stacktowerskyline",
+  "appName": "스택 타워: 스카이라인",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "backgroundColor": "#1B2845"
+  }
+}
