@@ -404,6 +404,11 @@
     display: none;
   }
 
+  .ad-btn:disabled {
+    opacity: 0.62;
+    cursor: default;
+  }
+
   .ad-btn svg {
     width: 18px;
     height: 18px;
@@ -643,8 +648,29 @@
   syncSoundUI();
   bestHud.textContent = String(bestScore);
 
+  // ===========================================================================
+  // Google AdMob 설정 (보상형 '광고 보고 이어하기')
+  // ---------------------------------------------------------------------------
+  //  · AdMob 앱 ID (Android) : ca-app-pub-6289985678557317~8605894380
+  //    → android/app/src/main/AndroidManifest.xml 의
+  //      com.google.android.gms.ads.APPLICATION_ID meta-data 값과 같아야 합니다.
+  //      (scripts/patch-android-manifest.mjs / CI 워크플로가 자동 주입)
+  //  · 실제 보상형 광고 단위 (rewarded_continue) : ca-app-pub-6289985678557317/6899941370
+  //  · Google 공식 Android 보상형 테스트 광고 단위 : ca-app-pub-3940256099942544/5224354917
+  // ===========================================================================
+  const ADMOB_CONFIG = {
+    APP_ID: 'ca-app-pub-6289985678557317~8605894380',
+    REWARDED_AD_UNIT_ID: 'ca-app-pub-6289985678557317/6899941370',
+    TEST_REWARDED_AD_UNIT_ID: 'ca-app-pub-3940256099942544/5224354917',
+    // 출시 전환 스위치: 출시용 빌드에서만 true 로 바꾸세요.
+    // ⚠️ false 인 동안에는 항상 Google 공식 테스트 광고만 요청하므로 실제 광고 노출·클릭이
+    //    일어나지 않습니다. 개발 중 실제 광고 단위로 테스트하면 AdMob 계정이 정지될 수 있어요.
+    USE_PRODUCTION_ADS: false
+  };
+
   // --- Safe AudioContext chime engine ---
   let audioCtx = null;
+  let noiseBuffer = null; // 잘리기(Slice) 효과음용 노이즈 버퍼 (한 번만 생성)
   function getAudioCtx() {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
@@ -692,23 +718,120 @@
     osc.stop(now + 0.36);
   }
 
-  function playMissTone() {
+  // 짧은 단음/글라이드음을 예약 재생하는 공통 헬퍼
+  function scheduleNote(ac, opts) {
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    const t0 = opts.at;
+    const peak = opts.gain == null ? 0.13 : opts.gain;
+    const attack = opts.attack == null ? 0.012 : opts.attack;
+    osc.type = opts.type || 'sine';
+    osc.frequency.setValueAtTime(opts.freq, t0);
+    if (opts.toFreq) osc.frequency.exponentialRampToValueAtTime(opts.toFreq, t0 + opts.dur);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.linearRampToValueAtTime(peak, t0 + attack);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + opts.dur);
+    osc.connect(gain);
+    gain.connect(ac.destination);
+    osc.start(t0);
+    osc.stop(t0 + opts.dur + 0.03);
+  }
+
+  function getNoiseBuffer(ac) {
+    if (noiseBuffer) return noiseBuffer;
+    const length = Math.max(1, Math.floor(ac.sampleRate * 0.2));
+    const buffer = ac.createBuffer(1, length, ac.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+    noiseBuffer = buffer;
+    return noiseBuffer;
+  }
+
+  // 게임 오버: 짧고 깔끔한 하강 톤
+  function playGameOverTone() {
     if (!soundOn) return;
     const ac = getAudioCtx();
     if (!ac) return;
     const now = ac.currentTime;
-    const osc = ac.createOscillator();
+    scheduleNote(ac, { type: 'triangle', freq: 392.00, toFreq: 329.63, at: now, dur: 0.16, gain: 0.13 });
+    scheduleNote(ac, { type: 'triangle', freq: 261.63, toFreq: 130.81, at: now + 0.14, dur: 0.34, gain: 0.13 });
+    scheduleNote(ac, { type: 'sine', freq: 130.81, at: now + 0.14, dur: 0.36, gain: 0.07 });
+  }
+
+  // 퍼펙트 콤보 3·5·10 돌파: 반짝이는 짧은 상승 아르페지오
+  function playComboMilestoneArpeggio(combo) {
+    if (!soundOn) return;
+    const ac = getAudioCtx();
+    if (!ac) return;
+    const now = ac.currentTime;
+    const notes = combo >= 10
+      ? [523.25, 659.25, 783.99, 1046.50, 1318.51, 1567.98]
+      : combo >= 5
+        ? [523.25, 659.25, 783.99, 1046.50]
+        : [523.25, 659.25, 783.99];
+    const step = 0.055;
+    notes.forEach((freq, i) => {
+      scheduleNote(ac, { type: 'triangle', freq, at: now + i * step, dur: 0.26, gain: 0.12 });
+      scheduleNote(ac, { type: 'sine', freq: freq * 2, at: now + i * step, dur: 0.18, gain: 0.04 });
+    });
+    const last = notes[notes.length - 1];
+    scheduleNote(ac, { type: 'sine', freq: last * 2, at: now + notes.length * step, dur: 0.34, gain: 0.055 });
+  }
+
+  // 블록이 잘려 나갈 때: 짧고 경쾌한 노이즈/필터 '촥' 스와이프
+  function playSliceTone() {
+    if (!soundOn) return;
+    const ac = getAudioCtx();
+    if (!ac) return;
+    const now = ac.currentTime;
+    const src = ac.createBufferSource();
+    src.buffer = getNoiseBuffer(ac);
+    const filter = ac.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = 1.1;
+    filter.frequency.setValueAtTime(3400, now);
+    filter.frequency.exponentialRampToValueAtTime(750, now + 0.13);
     const gain = ac.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(220, now);
-    osc.frequency.exponentialRampToValueAtTime(82, now + 0.32);
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.09, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
-    osc.connect(gain);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.16, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
+    src.connect(filter);
+    filter.connect(gain);
     gain.connect(ac.destination);
-    osc.start(now);
-    osc.stop(now + 0.36);
+    src.start(now);
+    src.stop(now + 0.17);
+  }
+
+  // 신기록 달성: 짧은 상승 팡파르
+  function playNewRecordFanfare() {
+    if (!soundOn) return;
+    const ac = getAudioCtx();
+    if (!ac) return;
+    const now = ac.currentTime;
+    const pickup = [523.25, 659.25, 783.99];
+    pickup.forEach((freq, i) => {
+      scheduleNote(ac, { type: 'triangle', freq, at: now + i * 0.085, dur: 0.2, gain: 0.12 });
+    });
+    const chordAt = now + pickup.length * 0.085;
+    [523.25, 659.25, 783.99, 1046.50].forEach((freq) => {
+      scheduleNote(ac, { type: 'triangle', freq, at: chordAt, dur: 0.62, gain: 0.085 });
+      scheduleNote(ac, { type: 'sine', freq: freq * 2, at: chordAt, dur: 0.5, gain: 0.03 });
+    });
+  }
+
+  // 광고 이어하기(부활): 기분 좋은 회복 사운드
+  function playReviveTone() {
+    if (!soundOn) return;
+    const ac = getAudioCtx();
+    if (!ac) return;
+    const now = ac.currentTime;
+    [392.00, 523.25, 659.25, 783.99].forEach((freq, i) => {
+      scheduleNote(ac, { type: 'sine', freq, at: now + i * 0.07, dur: 0.3, gain: 0.12 });
+      scheduleNote(ac, { type: 'triangle', freq: freq * 2, at: now + i * 0.07, dur: 0.2, gain: 0.035 });
+    });
+    [523.25, 659.25, 783.99].forEach((freq) => {
+      scheduleNote(ac, { type: 'sine', freq, at: now + 0.28, dur: 0.5, gain: 0.05 });
+    });
   }
 
   // --- Viewport / DPR ---
@@ -824,6 +947,12 @@
   let usedContinue = false;
   let countedThisRun = false;
   let adTimer = null;
+  let admobReady = null;            // AdMob 초기화 Promise (지연 1회)
+  let admobRewardedListener = null;
+  let admobDismissedListener = null;
+  let rewardedAdPending = null;     // { onReward, rewarded } — 표시 중인 보상형 광고 상태
+  let rewardedAdBusy = false;
+  let continueBtnFlashTimer = null;
 
   function makeInitialTower() {
     hueBase = Math.floor(Math.random() * 360);
@@ -896,8 +1025,109 @@
     bumpScoreUI();
   }
 
+  // --- AdMob 보상형 광고 (Capacitor 네이티브 Android 빌드에서만 동작) ---
+  function getNativeAdMob() {
+    const cap = window.Capacitor;
+    if (!cap || typeof cap.isNativePlatform !== 'function' || !cap.isNativePlatform()) return null;
+    if (typeof cap.isPluginAvailable === 'function' && !cap.isPluginAvailable('AdMob')) return null;
+    if (cap.Plugins && cap.Plugins.AdMob) return cap.Plugins.AdMob;
+    try {
+      if (typeof cap.registerPlugin === 'function') return cap.registerPlugin('AdMob');
+    } catch (_) {}
+    return null;
+  }
+
+  function ensureAdMobInitialized(AdMob) {
+    if (!admobReady) {
+      admobReady = (async () => {
+        if (!admobRewardedListener) {
+          admobRewardedListener = await AdMob.addListener('onRewardedVideoAdReward', () => {
+            if (rewardedAdPending) rewardedAdPending.rewarded = true;
+          });
+        }
+        if (!admobDismissedListener) {
+          admobDismissedListener = await AdMob.addListener('onRewardedVideoAdDismissed', () => {
+            const pending = rewardedAdPending;
+            rewardedAdPending = null;
+            rewardedAdBusy = false;
+            setContinueButtonLoading(false);
+            if (!pending) return;
+            if (pending.rewarded) {
+              pending.onReward();
+            } else {
+              // 광고를 끝까지 보지 않고 닫은 경우: 보상 없이 게임 오버 화면 유지
+              overOverlay.classList.remove('hidden');
+              flashContinueButtonMessage('끝까지 보면 이어하기가 열려요');
+            }
+          });
+        }
+        await AdMob.initialize();
+      })().catch((err) => {
+        admobReady = null;
+        throw err;
+      });
+    }
+    return admobReady;
+  }
+
+  function setContinueButtonLoading(loading) {
+    const label = continueAdBtn.querySelector('span');
+    if (continueBtnFlashTimer) {
+      clearTimeout(continueBtnFlashTimer);
+      continueBtnFlashTimer = null;
+    }
+    continueAdBtn.disabled = loading;
+    if (label) label.textContent = loading ? '광고 불러오는 중…' : '광고 보고 이어하기 (1회)';
+  }
+
+  function flashContinueButtonMessage(message) {
+    const label = continueAdBtn.querySelector('span');
+    if (!label) return;
+    label.textContent = message;
+    if (continueBtnFlashTimer) clearTimeout(continueBtnFlashTimer);
+    continueBtnFlashTimer = setTimeout(() => {
+      continueBtnFlashTimer = null;
+      const span = continueAdBtn.querySelector('span');
+      if (span) span.textContent = '광고 보고 이어하기 (1회)';
+    }, 2600);
+  }
+
+  function showNativeRewardedAd(AdMob, onReward) {
+    if (rewardedAdBusy) return;
+    rewardedAdBusy = true;
+    setContinueButtonLoading(true);
+    const useProductionAds = ADMOB_CONFIG.USE_PRODUCTION_ADS === true;
+    const adId = useProductionAds ? ADMOB_CONFIG.REWARDED_AD_UNIT_ID : ADMOB_CONFIG.TEST_REWARDED_AD_UNIT_ID;
+    ensureAdMobInitialized(AdMob)
+      .then(() => {
+        rewardedAdPending = { onReward, rewarded: false };
+        overOverlay.classList.add('hidden');
+        // isTesting: true → Google 공식 테스트 광고 단위로 요청 (계정 제재 방지)
+        return AdMob.prepareRewardVideoAd({ adId, isTesting: !useProductionAds });
+      })
+      .then(() => AdMob.showRewardVideoAd())
+      .catch((err) => {
+        rewardedAdPending = null;
+        rewardedAdBusy = false;
+        overOverlay.classList.remove('hidden');
+        setContinueButtonLoading(false);
+        console.warn('[AdMob] 보상형 광고를 표시하지 못했습니다:', err);
+        flashContinueButtonMessage('광고를 불러오지 못했어요. 잠시 후 다시 시도해 주세요');
+      });
+  }
+
   function showRewardedAdPreview(onReward) {
-    // 출시 시 이 함수 내부만 AdMob RewardedAd SDK 호출로 교체하면 됩니다.
+    // 단일 진입점: 네이티브(Capacitor)에서는 AdMob 보상형, 웹/미리보기에서는 3초 미리보기 모달
+    const AdMob = getNativeAdMob();
+    if (AdMob) {
+      showNativeRewardedAd(AdMob, onReward);
+      return;
+    }
+    showRewardedAdPreviewModal(onReward);
+  }
+
+  function showRewardedAdPreviewModal(onReward) {
+    // 웹/미리보기용 3초 리워드 모달 (AdMob SDK를 쓸 수 없을 때의 폴백)
     overOverlay.classList.add('hidden');
     adOverlay.classList.remove('hidden');
     const totalMs = 3000;
@@ -929,14 +1159,14 @@
     if (comboTimer) clearTimeout(comboTimer);
     comboTimer = setTimeout(() => comboBadge.classList.remove('show'), 1100);
     spawnNextBlock();
-    playPlaceTone(3);
+    playReviveTone();
   }
 
   function endGame() {
     mode = 'over';
     tapHint.classList.add('hidden');
     comboBadge.classList.remove('show');
-    playMissTone();
+    playGameOverTone();
 
     if (!countedThisRun) {
       totalPlays += 1;
@@ -966,6 +1196,7 @@
     setTimeout(() => {
       if (mode === 'over') {
         overOverlay.classList.remove('hidden');
+        if (isNewRecord && score > 0) playNewRecordFanfare();
       }
     }, 420);
   }
@@ -1036,6 +1267,7 @@
       shake = Math.min(8, 2.5 + combo * 0.9);
       triggerComboBadge(combo);
       playPlaceTone(combo);
+      if (combo === 3 || combo === 5 || combo === 10) playComboMilestoneArpeggio(combo);
     } else {
       combo = 0;
       const overlap = size - absDelta;
@@ -1078,6 +1310,7 @@
           life: 1.0
         });
       }
+      playSliceTone();
       playPlaceTone(0);
     }
 
